@@ -41,6 +41,14 @@
     color: #111;
     margin-bottom: 8px;
   }
+  .title {
+    font-size: 15px;
+    font-weight: 600;
+    color: #111;
+    line-height: 1.5;
+    margin-bottom: 6px;
+  }
+  .title.error { color: #e74c3c; }
   .message {
     font-size: 14px;
     color: #888;
@@ -57,28 +65,143 @@
     margin: 0 auto;
   }
   @keyframes spin { to { transform: rotate(360deg); } }
-  .error { color: #e74c3c; font-size: 14px; }
+  .return-button {
+    display: block;
+    width: 100%;
+    height: 50px;
+    line-height: 50px;
+    border-radius: 14px;
+    background: #00C73C;
+    color: white;
+    font-size: 16px;
+    font-weight: 600;
+    text-decoration: none;
+  }
+  .return-button:active { opacity: 0.85; }
+  .hint {
+    margin-top: 14px;
+    font-size: 12px;
+    color: #aaa;
+    line-height: 1.6;
+  }
+  [hidden] { display: none !important; }
 </style>
 </head>
 <body>
 <div class="card">
   <div class="icon">🏃</div>
   <div class="app-name">Pacing</div>
-  <div class="message" id="msg">네이버 로그인 처리 중이에요.<br>잠시만 기다려주세요.</div>
+  <div class="title" id="title">네이버 로그인 처리 중이에요</div>
+  <div class="message" id="msg">Pacing 앱으로 돌아가는 중이에요.<br>잠시만 기다려주세요.</div>
   <div class="spinner" id="spinner"></div>
+  <a class="return-button" id="returnButton" href="#" hidden>Pacing 앱으로 돌아가기</a>
+  <div class="hint" id="hint" hidden></div>
 </div>
 <script>
-  var params = new URLSearchParams(window.location.search);
-  var code = params.get('code');
-  var state = params.get('state');
-  if (code && state) {
-    setTimeout(function() {
-      window.location.href = 'naverPacing://oauth?code=' + encodeURIComponent(code) + '&state=' + encodeURIComponent(state);
+  (function () {
+    var APP_CALLBACK = 'naverPacing://oauth';
+    // 자동 복귀 시도 후에도 페이지가 보이면 버튼을 띄우기까지 기다리는 시간.
+    // URL Scheme 이동 성공 여부는 JavaScript로 확실히 알 수 없으므로,
+    // 이 값은 "실패 판정"이 아니라 "사용자가 직접 다시 누를 수 있게 하는 시점"이다.
+    var FALLBACK_DELAY_MS = 2500;
+
+    var params = new URLSearchParams(window.location.search);
+    var code = params.get('code');
+    var state = params.get('state');
+    var error = params.get('error');
+
+    var titleEl = document.getElementById('title');
+    var msgEl = document.getElementById('msg');
+    var spinnerEl = document.getElementById('spinner');
+    var buttonEl = document.getElementById('returnButton');
+    var hintEl = document.getElementById('hint');
+
+    function callbackURL(query) {
+      var parts = [];
+      Object.keys(query).forEach(function (key) {
+        if (query[key]) parts.push(key + '=' + encodeURIComponent(query[key]));
+      });
+      return APP_CALLBACK + (parts.length ? '?' + parts.join('&') : '');
+    }
+
+    // 쿼리 값은 HTML로 넣지 않고 고정 문구만 textContent로 표시한다.
+    function setLines(el, lines) {
+      el.textContent = '';
+      lines.forEach(function (line, index) {
+        if (index > 0) el.appendChild(document.createElement('br'));
+        el.appendChild(document.createTextNode(line));
+      });
+    }
+
+    function showFallback(options) {
+      spinnerEl.hidden = true;
+      titleEl.classList.toggle('error', !!options.isError);
+      titleEl.textContent = options.title;
+      setLines(msgEl, options.message);
+      buttonEl.href = options.href;
+      buttonEl.hidden = false;
+      setLines(hintEl, options.hint);
+      hintEl.hidden = false;
+    }
+
+    var RESTART_HINT = ['버튼을 눌러도 앱이 열리지 않으면', '이 창을 닫고 앱에서 네이버 로그인을 다시 시작해주세요.'];
+
+    if (error) {
+      var denied = error === 'access_denied';
+      showFallback({
+        isError: !denied,
+        title: denied ? '네이버 로그인을 취소했어요' : '네이버 인증 중 문제가 생겼어요',
+        message: denied
+          ? ['앱으로 돌아가 다른 방법으로 로그인하거나', '다시 시도할 수 있어요.']
+          : ['앱으로 돌아가 네이버 로그인을 다시 시도해주세요.'],
+        href: callbackURL({ error: error, state: state }),
+        hint: RESTART_HINT
+      });
+      return;
+    }
+
+    if (!code || !state) {
+      showFallback({
+        isError: true,
+        title: '로그인 정보가 전달되지 않았어요',
+        message: ['네이버에서 필요한 정보를 받지 못했어요.', '앱으로 돌아가 다시 시도해주세요.'],
+        href: callbackURL({ error: 'missing_params', state: state }),
+        hint: RESTART_HINT
+      });
+      return;
+    }
+
+    var successURL = callbackURL({ code: code, state: state });
+    var fallbackDue = false;
+    var fallbackShown = false;
+
+    function showReturnFallback() {
+      if (fallbackShown) return;
+      fallbackShown = true;
+      showFallback({
+        isError: false,
+        title: '앱이 열리지 않았나요?',
+        message: ['아래 버튼을 눌러 Pacing 앱으로 돌아가주세요.'],
+        href: successURL,
+        hint: RESTART_HINT
+      });
+    }
+
+    // 앱 전환·시스템 안내창으로 페이지가 잠시 가려질 수 있다.
+    // 가려진 동안 시간이 지났다면, 사용자가 다시 이 페이지를 보게 될 때 버튼을 띄운다.
+    document.addEventListener('visibilitychange', function () {
+      if (!document.hidden && fallbackDue) showReturnFallback();
+    });
+
+    setTimeout(function () {
+      window.location.href = successURL;
     }, 300);
-  } else {
-    document.getElementById('spinner').style.display = 'none';
-    document.getElementById('msg').innerHTML = '<span class="error">오류가 발생했습니다.<br>앱으로 돌아가 다시 시도해주세요.</span>';
-  }
+
+    setTimeout(function () {
+      fallbackDue = true;
+      if (!document.hidden) showReturnFallback();
+    }, FALLBACK_DELAY_MS);
+  })();
 </script>
 </body>
 </html>
