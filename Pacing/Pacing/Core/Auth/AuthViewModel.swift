@@ -267,7 +267,10 @@ final class AuthViewModel: ObservableObject {
     nonisolated(unsafe) private static var _naverContext: NaverPresentationContext?
 
     func signInWithNaver(appState: AppState) async {
+        // 진행 중인 네이버 인증 창이 있으면 새 요청을 만들지 않는다.
+        guard Self._naverSession == nil else { return }
         isLoading = true
+        errorMessage = nil
         defer { isLoading = false; appState.isAuthLoading = false }
 
         let clientID = "hxrh7_6fG3iRc6tKxOuY"
@@ -305,12 +308,24 @@ final class AuthViewModel: ObservableObject {
                 session.prefersEphemeralWebBrowserSession = false
                 session.presentationContextProvider = ctx
                 Self._naverSession = session
-                session.start()
+                // 시작에 실패하면 완료 핸들러가 호출되지 않으므로 직접 끝내 로딩이 남지 않게 한다.
+                if !session.start() {
+                    Self._naverSession = nil
+                    Self._naverContext = nil
+                    continuation.resume(throwing: NSError(domain: "NaverLogin", code: -3))
+                }
             }
 
-            guard let parts = URLComponents(url: callbackURL, resolvingAgainstBaseURL: false),
-                  let code  = parts.queryItems?.first(where: { $0.name == "code" })?.value
-            else { errorMessage = "네이버 로그인에 실패했어요."; return }
+            let code: String
+            switch NaverOAuthCallback.parse(callbackURL, expectedState: state) {
+            case .authorized(let authorizedCode):
+                code = authorizedCode
+            case .cancelled:
+                return
+            case .failed(let failure):
+                errorMessage = Self.naverCallbackErrorMessage(for: failure)
+                return
+            }
 
             let functions = Functions.functions(region: "asia-northeast3")
             let result = try await functions.httpsCallable("naverLogin").call(["code": code, "state": state])
@@ -326,10 +341,35 @@ final class AuthViewModel: ObservableObject {
             appState.isLoggedIn = true
             await restoreProfile(appState: appState)
         } catch {
-            let nsErr = error as NSError
-            if nsErr.domain == ASWebAuthenticationSessionErrorDomain && nsErr.code == 1 { return }
-            if let msg = Self.koreanAuthError(error) { errorMessage = msg }
+            errorMessage = Self.naverSignInErrorMessage(for: error)
         }
+    }
+
+    /// 콜백 URL 해석 실패를 사용자 안내 문구로 바꾼다.
+    static func naverCallbackErrorMessage(for failure: NaverOAuthCallback.Failure) -> String {
+        switch failure {
+        case .stateMismatch:
+            return "이전 로그인 요청의 응답이에요. 네이버 로그인을 다시 시도해주세요."
+        case .invalidURL, .missingParameters, .provider:
+            return "네이버 인증 정보를 받지 못했어요. 다시 시도해주세요."
+        }
+    }
+
+    /// 네이버 로그인 중 발생한 오류를 안내 문구로 바꾼다. 사용자가 인증 창을 닫은 경우는 nil.
+    static func naverSignInErrorMessage(for error: Error) -> String? {
+        let nsErr = error as NSError
+        if nsErr.domain == ASWebAuthenticationSessionErrorDomain {
+            if nsErr.code == ASWebAuthenticationSessionError.canceledLogin.rawValue { return nil }
+            return "네이버 로그인 화면을 열지 못했어요. 다시 시도해주세요."
+        }
+        if nsErr.domain == "NaverLogin" {
+            return "네이버 로그인 화면을 열지 못했어요. 다시 시도해주세요."
+        }
+        if nsErr.domain == FunctionsErrorDomain,
+           FunctionsErrorCode(rawValue: nsErr.code) == .unauthenticated {
+            return "네이버 인증이 만료되었어요. 다시 시도해주세요."
+        }
+        return koreanAuthError(error)
     }
 
     // MARK: - 카카오 로그인
